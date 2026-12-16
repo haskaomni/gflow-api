@@ -97,6 +97,20 @@ UNAVAILABLE = {
     "omni-flash": "retired by Flow on 2026-12-07",
 }
 ASPECTS = ["1:1", "16:9", "9:16", "4:3", "3:4"]
+_ASPECT_RATIOS = [("1:1", 1.0), ("16:9", 16 / 9), ("9:16", 9 / 16), ("4:3", 4 / 3), ("3:4", 3 / 4)]
+
+
+def _parse_aspect(raw: Any) -> str:
+    s = str(raw or "").strip().lower()
+    if s in ASPECTS:
+        return s
+    m = re.fullmatch(r"(\d+)\s*x\s*(\d+)", s)
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if w > 0 and h > 0:
+            target = w / h
+            return min(_ASPECT_RATIOS, key=lambda kv: abs(kv[1] - target))[0]
+    return "1:1"
 
 INSTRUCTIONS = """Google Flow image/video generation via gflow-cli. Rules:
 1) Generation calls are serialized server-side (one browser, one profile). Clients need no rate limiting, but parallelism will not speed anything up.
@@ -805,8 +819,7 @@ async def rest_image_generations(request):
         return JSONResponse({"error": {"message": "prompt is required"}}, status_code=400)
     if (bad := check_model(model, "image")):
         return JSONResponse(bad["error"], status_code=400)
-    size = body.get("size", "1:1")
-    aspect = size if size in ASPECTS else "1:1"
+    aspect = _parse_aspect(body.get("aspect_ratio") or body.get("size"))
     count = max(1, min(4, int(body.get("n", 1))))
     target = new_dir("img")
     try:
@@ -827,50 +840,143 @@ async def rest_image_generations(request):
     })
 
 
-async def rest_image_edits(request):
-    """OpenAI Images Edits：multipart 上传图片，普通模型走 i2i --ref，图层模型走 image layers。"""
-    form = await request.form()
-    prompt = (form.get("prompt") or "").strip()
-    model = form.get("model", "nano2")
-    if isinstance(model, str):
-        model = IMAGE_SLUGS.get(model, model)
-    if not prompt:
-        return JSONResponse({"error": {"message": "prompt is required", "param": "prompt"}}, status_code=400)
+async def _collect_json_edit_refs(body: dict[str, Any], target: Path, allow_uuid: bool = False) -> list[str]:
+    """从 JSON 请求提取最多 4 张输入参考图（data URL / base64 / HTTP(S) URL / 服务端路径 / 可选 UUID）。"""
+    raw_cands: list[Any] = []
+    for key in ("source", "image", "images", "image_input", "input_references", "image_url"):
+        val = body.get(key)
+        if not val:
+            continue
+        raw_cands.extend(val if isinstance(val, list) else [val])
 
-    uploads = []
-    for key in ("image", "image[]", "images"):
-        for item in form.getlist(key):
-            if hasattr(item, "read"):
-                uploads.append(item)
-    if not uploads:
-        return JSONResponse({"error": {"message": "multipart field `image` (one or more files) is required",
-                                       "param": "image"}}, status_code=400)
+    urls: list[str] = []
+    for item in raw_cands:
+        if isinstance(item, str):
+            s = item.strip()
+        elif isinstance(item, dict):
+            s = str((item.get("image_url") or {}).get("url") or item.get("url") or "").strip()
+            if not s and item.get("b64_json"):
+                s = f"data:image/png;base64,{str(item['b64_json']).strip()}"
+        else:
+            s = ""
+        if s and s not in urls:
+            urls.append(s)
 
-    target = new_dir("layers" if model in LAYER_MODELS else "edit")
     input_dir = target / "_input"
     input_dir.mkdir(parents=True, exist_ok=True)
-    refs = []
-    for i, up in enumerate(uploads[:4]):
-        raw = await up.read()
-        if len(raw) > 20 * 1024 * 1024:
-            return JSONResponse({"error": {"message": "each image must be <= 20MB"}}, status_code=400)
-        p = input_dir / f"ref{i}.png"
-        p.write_bytes(raw)
-        refs.append(str(p))
+    refs: list[str] = []
+    for cand in urls:
+        if len(refs) >= 4:
+            break
+        if cand.startswith("data:"):
+            try:
+                raw = base64.b64decode(cand.split(",", 1)[1])
+            except Exception:
+                continue
+            if len(raw) > 20 * 1024 * 1024:
+                continue
+            p = input_dir / f"ref{len(refs)}.png"
+            p.write_bytes(raw)
+            refs.append(str(p))
+        elif allow_uuid and re.fullmatch(r"[0-9a-f-]{36}", cand):
+            refs.append(cand)
+        elif cand.startswith("http://") or cand.startswith("https://"):
+            try:
+                async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+                    async with client.stream("GET", cand) as r:
+                        if r.status_code != 200:
+                            continue
+                        chunks, total = [], 0
+                        async for chunk in r.aiter_bytes():
+                            total += len(chunk)
+                            if total > 20 * 1024 * 1024:
+                                break
+                            chunks.append(chunk)
+                        if total > 20 * 1024 * 1024 or not chunks:
+                            continue
+                        raw = b"".join(chunks)
+            except Exception:
+                continue
+            p = input_dir / f"ref{len(refs)}.png"
+            p.write_bytes(raw)
+            refs.append(str(p))
+        elif cand.startswith("/") and Path(cand).is_file():
+            refs.append(cand)
+        elif not cand.startswith(("http://", "https://", "/")) and len(cand) > 64:
+            try:
+                raw = base64.b64decode(cand)
+            except Exception:
+                continue
+            if 0 < len(raw) <= 20 * 1024 * 1024:
+                p = input_dir / f"ref{len(refs)}.png"
+                p.write_bytes(raw)
+                refs.append(str(p))
+    return refs
+
+
+async def rest_image_edits(request):
+    """OpenAI Images Edits：支持 multipart 上传与 JSON，普通模型走 i2i --ref，图层模型走 image layers。"""
+    ctype = (request.headers.get("content-type") or "").lower()
+    is_json = "application/json" in ctype
+
+    if is_json:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": {"message": "request body must be JSON"}}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": {"message": "request body must be a JSON object"}}, status_code=400)
+        prompt = (body.get("prompt") or "").strip()
+        model = body.get("model", "nano2")
+        if isinstance(model, str):
+            model = IMAGE_SLUGS.get(model, model)
+        target = new_dir("layers" if model in LAYER_MODELS else "edit")
+        refs = await _collect_json_edit_refs(body, target, allow_uuid=(model in LAYER_MODELS))
+        if not refs:
+            return JSONResponse({"error": {"message": "at least one source image is required",
+                                           "param": "image"}}, status_code=400)
+        count = max(1, min(4, int(body.get("n", 1))))
+        aspect = _parse_aspect(body.get("aspect_ratio") or body.get("size"))
+    else:
+        form = await request.form()
+        prompt = (form.get("prompt") or "").strip()
+        model = form.get("model", "nano2")
+        if isinstance(model, str):
+            model = IMAGE_SLUGS.get(model, model)
+        uploads = []
+        for key in ("image", "image[]", "images"):
+            for item in form.getlist(key):
+                if hasattr(item, "read"):
+                    uploads.append(item)
+        if not uploads:
+            return JSONResponse({"error": {"message": "multipart field `image` (one or more files) is required",
+                                           "param": "image"}}, status_code=400)
+        target = new_dir("layers" if model in LAYER_MODELS else "edit")
+        input_dir = target / "_input"
+        input_dir.mkdir(parents=True, exist_ok=True)
+        refs = []
+        for i, up in enumerate(uploads[:4]):
+            raw = await up.read()
+            if len(raw) > 20 * 1024 * 1024:
+                return JSONResponse({"error": {"message": "each image must be <= 20MB"}}, status_code=400)
+            p = input_dir / f"ref{i}.png"
+            p.write_bytes(raw)
+            refs.append(str(p))
+        count = max(1, min(4, int(form.get("n", 1))))
+        aspect = _parse_aspect(form.get("aspect_ratio") or form.get("size"))
 
     if model in LAYER_MODELS:
         try:
-            files = await run_layers(refs[0], prompt, target)
+            files = await run_layers(refs[0], prompt or None, target)
         except Exception as exc:
             return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
                                            "code": "layer_decomposition_failed"}}, status_code=500)
         return layers_response(model, files, target)
 
+    if not prompt:
+        return JSONResponse({"error": {"message": "prompt is required", "param": "prompt"}}, status_code=400)
     if (bad := check_model(model, "image")):
         return JSONResponse(bad["error"], status_code=400)
-    count = max(1, min(4, int(form.get("n", 1))))
-    size = form.get("size", "1:1")
-    aspect = size if size in ASPECTS else "1:1"
     args = ["image", "i2i", prompt, "--model", model, "--aspect", aspect,
             "-n", str(count), "--out", str(target), "-o", "json"]
     for r in refs:
