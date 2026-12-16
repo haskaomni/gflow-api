@@ -34,7 +34,7 @@ RUN pip install --break-system-packages --ignore-installed --no-cache-dir "gflow
     && python3 -m playwright install --with-deps chromium \
     && chmod -R a+rX /opt/pw-browsers
 
-RUN useradd -m -u 1000 -s /bin/bash flow \
+RUN useradd -m -u 10000 -s /bin/bash flow \
     && mkdir -p /data/output /data/tasks /app \
     && chown -R flow:flow /data /home/flow
 
