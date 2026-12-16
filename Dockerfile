@@ -18,7 +18,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     HOME=/home/flow
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 python3-pip python3-venv \
+      python3 python3-pip python3-venv libatomic1 \
       xvfb x11vnc novnc websockify ffmpeg supervisor curl ca-certificates \
       fonts-noto-cjk fonts-liberation xdg-utils dbus-x11 \
     && rm -rf /var/lib/apt/lists/*
