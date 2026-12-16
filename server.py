@@ -168,7 +168,8 @@ async def gflow(args: list[str], *, timeout: int = 1800, extra_env: dict[str, st
     proc = await asyncio.create_subprocess_exec(
         GFLOW_BIN, *args,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env={**CLI_ENV, **(extra_env or {})}, cwd="/home/projects/gflow-cli",
+        env={**CLI_ENV, **(extra_env or {})},
+        cwd=os.environ.get("GFLOW_CWD") or str(Path(__file__).resolve().parent),
     )
     try:
         out, err_s = await asyncio.wait_for(proc.communicate(), timeout)
