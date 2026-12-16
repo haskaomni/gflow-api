@@ -1,0 +1,25 @@
+# Notices
+
+## Upstream driver
+
+The actual Google Flow automation is done by **gflow-cli**:
+https://github.com/ffroliva/gflow-cli — Copyright Flavio Oliva, MIT License.
+
+gflow-api is an independent wrapper/deployment around that project. It is **not**
+affiliated with Google, and not affiliated with gflow-cli's author.
+
+## Components included in the Docker image
+
+- gflow-cli (MIT)
+- Playwright / Chromium (Apache-2.0 / BSD)
+- Google Chrome stable (Google's proprietary terms apply to that binary)
+- Xvfb, x11vnc, noVNC, websockify, ffmpeg, supervisor (their respective licenses)
+- MCP Python SDK (MIT), httpx (BSD), uvicorn (BSD)
+
+## Disclaimer
+
+- Unofficial tooling. Automating Google Flow may be subject to Google's terms of
+  service and account restrictions; use at your own risk.
+- Video generation spends **real credits** on the user's own Google account.
+  Review `max_credits` and the serial queue before exposing the API to others.
+- Never commit `daemon.token`, auth profiles, or generated content to the repo.

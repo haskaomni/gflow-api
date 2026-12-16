@@ -1,0 +1,129 @@
+# gflow-api
+
+One Docker container that turns [gflow-cli](https://github.com/ffroliva/gflow-cli) into a
+usable, well-shaped API for **Google Flow** (Nano Banana images, Veo / Omni videos,
+layer decomposition), with a browser and a noVNC desktop included.
+
+- **MCP** (streamable HTTP, stateless JSON) for agents
+- **OpenRouter-style REST** for anything else: `POST /api/v1/images/generations`,
+  `POST /api/v1/videos`, `GET /api/v1/videos/{id}`, `GET /api/v1/videos/{id}/content`
+- **noVNC desktop** on port 6080 for the one-time Google sign-in and for debugging
+- Serial generation queue (one browser, one profile), async video jobs, unified error
+  envelopes, model availability list
+
+> Unofficial. Not affiliated with Google or with gflow-cli's author. See `NOTICE`.
+
+## Quickstart (amd64)
+
+```bash
+docker compose up -d --build
+
+# 1) sign in (opens Chrome inside the container)
+./scripts/login.sh
+#    then open http://<host>:6080 in your browser, sign in to Google,
+#    and keep going until the Flow editor itself loads
+
+# 2) smoke test (no credits spent)
+./scripts/smoke.sh
+```
+
+Without compose:
+
+```bash
+docker build -t gflow-api .
+docker run -d --name gflow-api \
+  -p 9008:9008 -p 6080:6080 --shm-size=1g \
+  -e VNC_PASSWORD=change-me \
+  -v gflow-data:/data -v gflow-auth:/home/flow/.local/share/gflow-cli \
+  gflow-api
+```
+
+If you don't set `GFLOW_MCP_TOKEN`, a token is generated on first start, printed to the
+container log, and stored in `/data/daemon.token`.
+
+## API
+
+All endpoints require `Authorization: Bearer <token>`.
+
+### REST
+
+| Endpoint | Description |
+|---|---|
+| `GET /api/v1/models` | Models with `available` / `unavailable_reason` and aliases |
+| `POST /api/v1/images/generations` (alias `POST /api/v1/images`) | OpenAI Images shape, sync `b64_json` |
+| `GET /api/v1/videos/models` | Video models and supported parameters |
+| `POST /api/v1/videos` | Submit video job → `202 {id,status:"pending",polling_url}` |
+| `GET /api/v1/videos/{id}` | Poll: `pending / in_progress / completed / failed` |
+| `GET /api/v1/videos/{id}/content?index=0` | Download the mp4 (404 until completed) |
+
+`callback_url` is supported for a terminal-state webhook.
+
+```bash
+curl -X POST http://<host>:9008/api/v1/videos \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/veo-3.1-lite","prompt":"A teapot, steam rising","aspect_ratio":"16:9"}'
+# poll polling_url until completed, then download unsigned_urls[0]
+```
+
+### MCP tools
+
+`models_list`, `credits_get`, `image_generate`, `image_layers`, `svg_layers`,
+`video_generate`, `task_get`, `image_show`.
+
+```json
+{"mcpServers": {"gflow": {
+  "type": "http", "url": "http://<host>:9008/mcp",
+  "headers": {"Authorization": "Bearer <token>"}
+}}}
+```
+
+## Model names
+
+OpenRouter-style slugs are accepted everywhere in the REST layer; internal aliases work too.
+
+| Slug | Internal | Notes |
+|---|---|---|
+| `google/gemini-nano-banana-2.1` | `nano2` | image |
+| `google/gemini-nano-banana-3` | `nano3` | image |
+| `google/gemini-3.1-flash-lite-image` | `nano2-lite` | image |
+| `google/gemini-3-pro-image` | `nano-pro` | availability depends on the account |
+| `google/imagen-4` | `image4` | not ported on flow.google.com (upstream #639) |
+| `google/nano-banana-3-layer-decomposition` | layer split | needs an input image, 0 credits |
+| `google/veo-3.1-lite` | `veo-lite` | video, ~8s |
+| `google/omni-1.2-flash` | `omni-1.2-flash` | video, 3–15s |
+
+## Configuration
+
+| Env | Default | Meaning |
+|---|---|---|
+| `GFLOW_MCP_TOKEN` | generated | API bearer token |
+| `GFLOW_MCP_PORT` / `GFLOW_MCP_HOST` | `9008` / `0.0.0.0` | API bind |
+| `GFLOW_PROJECT` | empty | Pin an existing Flow project id (recommended) |
+| `VNC_PASSWORD` | empty | noVNC password; **set it on shared networks** |
+| `GFLOW_MODELS_UNAVAILABLE` | empty | e.g. `nano-pro,image4,veo-lite-lp` |
+| `GFLOW_CLI_BROWSER_VISIBILITY` | `headed` | Some accounts are rejected when headless |
+| `GFLOW_VERSION` (build ARG) | `0.118.0` | gflow-cli version |
+
+Volumes: `/data` (outputs, tasks, token) and `/home/flow/.local/share/gflow-cli` (Google session).
+
+## Costs and limitations
+
+- Images are treated as free by upstream; layer decomposition and layered SVG are 0 credits.
+- **Videos spend real credits** on your Google account. `usage.credits` in the job response is
+  measured from the balance before/after, not an estimate.
+- Video jobs occasionally finish on Flow but fail to download; the wrapper auto-fetches by media
+  id when it has one. If the submit reply was lost, the job fails with a hint: **check the Flow
+  project before retrying, a retry bills again.**
+- i2v uploads the initial frame and needs a one-time upload-terms confirmation by the account
+  owner: `./scripts/accept-upload-terms.sh`. Without it you get `UploadConsentRequiredError`.
+- One generation at a time per container. For parallelism, run more containers with different
+  Google accounts/profiles.
+
+## Development / CI
+
+`.github/workflows/docker.yml` builds `linux/amd64`, pushes to GHCR on `main` and on `v*` tags,
+and runs a smoke test that needs no Google account.
+
+## License
+
+MIT (see `LICENSE`). Upstream and bundled-component notices in `NOTICE`.

@@ -1,0 +1,25 @@
+services:
+  gflow-api:
+    build: .
+    image: gflow-api:latest
+    container_name: gflow-api
+    ports:
+      - "9008:9008"   # MCP + REST API
+      - "6080:6080"   # noVNC 远程桌面（登录/排障用）
+    environment:
+      # API token；不设置则首次启动自动生成，写入 /data/daemon.token 并打印到日志
+      GFLOW_MCP_TOKEN: ${GFLOW_MCP_TOKEN:-}
+      # 固定使用某个已存在的 Flow 项目 id（可选，建议设置；新首页自动建项目可能失败）
+      GFLOW_PROJECT: ${GFLOW_PROJECT:-}
+      # noVNC 桌面密码；公开网络务必设置
+      VNC_PASSWORD: ${VNC_PASSWORD:-}
+      # 按账号裁剪模型，如 "nano-pro,image4,veo-lite-lp"
+      GFLOW_MODELS_UNAVAILABLE: ${GFLOW_MODELS_UNAVAILABLE:-}
+    volumes:
+      - gflow-data:/data
+      - gflow-auth:/home/flow/.local/share/gflow-cli
+    shm_size: 1gb
+    restart: unless-stopped
+volumes:
+  gflow-data:
+  gflow-auth:

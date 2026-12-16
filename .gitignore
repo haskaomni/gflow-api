@@ -1,0 +1,11 @@
+.git
+.venv/
+__pycache__/
+*.pyc
+output/
+tasks/
+test-output/
+daemon.token
+*.log
+.env
+.DS_Store
