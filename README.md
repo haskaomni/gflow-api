@@ -15,9 +15,30 @@ layer decomposition), with a browser and a noVNC desktop included.
 
 ## Quickstart (amd64)
 
-```bash
-docker compose up -d --build
+### Option 1: One-liner (`docker run`)
 
+```bash
+docker run -d --name gflow-api --restart unless-stopped \
+  -p 9008:9008 -p 127.0.0.1:6080:6080 \
+  --security-opt seccomp=unconfined \
+  -v gflow-data:/data \
+  -v gflow-auth:/home/flow/.local/share/gflow-cli \
+  ghcr.io/haskaomni/gflow-api:latest
+```
+
+`--security-opt seccomp=unconfined` is required for Chrome's sandbox inside Docker, and the two `-v` volumes persist the API token/outputs and Google login across restarts.
+
+### Option 2: Docker Compose
+
+```bash
+docker compose up -d
+```
+
+`docker-compose.yml` pulls `ghcr.io/haskaomni/gflow-api:latest` directly (`docker compose pull && docker compose up -d` to upgrade, or uncomment `build: .` to build from source).
+
+### First login & smoke test
+
+```bash
 # 1) On first start with no saved session, Chrome opens automatically inside noVNC.
 #    Open http://127.0.0.1:6080 in your browser (or via SSH tunnel), sign in to Google,
 #    and keep going until the Flow editor itself loads.
@@ -25,17 +46,6 @@ docker compose up -d --build
 
 # 2) Smoke test (no credits spent)
 ./scripts/smoke.sh
-```
-
-Without compose:
-
-```bash
-docker build -t gflow-api .
-docker run -d --name gflow-api \
-  -p 9008:9008 -p 6080:6080 --shm-size=1g \
-  -e VNC_PASSWORD=change-me \
-  -v gflow-data:/data -v gflow-auth:/home/flow/.local/share/gflow-cli \
-  gflow-api
 ```
 
 If you don't set `GFLOW_MCP_TOKEN`, a token is generated on first start, printed to the
@@ -209,6 +219,7 @@ OpenRouter-style slugs are accepted everywhere in the REST layer; internal alias
 | `GFLOW_API_BIND` / `GFLOW_NOVNC_BIND` | `9008` / `127.0.0.1:6080` | Compose host port bindings |
 | `GFLOW_AUTO_LOGIN` | `1` | Auto-open login browser on first start when signed out (`0` to disable) |
 | `GFLOW_PROJECT` | empty | Optional; leave empty to auto-create and reuse a Flow project |
+| `GFLOW_REST_QUEUE_WAIT` | `0` | Seconds to wait when busy on REST image endpoints before returning `429` |
 | `VNC_PASSWORD` | empty | noVNC password; **set it if exposing 6080 beyond localhost** |
 | `GFLOW_MODELS_UNAVAILABLE` | empty | e.g. `nano-pro,image4,veo-lite-lp` |
 | `GFLOW_CLI_BROWSER_VISIBILITY` | `headed` | Some accounts are rejected when headless |

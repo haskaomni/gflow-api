@@ -10,8 +10,29 @@
 
 ## 快速开始（amd64）
 
+### 方式一：一行 `docker run`（直接拉取 GHCR 预构建镜像）
+
 ```bash
-docker compose up -d --build
+docker run -d --name gflow-api --restart unless-stopped \
+  -p 9008:9008 -p 127.0.0.1:6080:6080 \
+  --security-opt seccomp=unconfined \
+  -v gflow-data:/data \
+  -v gflow-auth:/home/flow/.local/share/gflow-cli \
+  ghcr.io/haskaomni/gflow-api:latest
+```
+
+> `--security-opt seccomp=unconfined` 用于在 Docker 内启用 Chrome 沙箱；两个 `-v` 卷用于持久化 API token/输出文件与 Google 登录态。
+
+### 方式二：Docker Compose
+
+```bash
+docker compose up -d
+# 更新镜像：docker compose pull && docker compose up -d
+```
+
+### 首次登录与自检
+
+```bash
 # 1) 首次启动且未登录时，容器会自动在桌面拉起 Chrome 登录页；
 #    直接打开 http://127.0.0.1:6080 （noVNC）登录 Google 直到 Flow 编辑器出现即可
 #    （如窗口已超时或需换号，可手动执行 ./scripts/login.sh）

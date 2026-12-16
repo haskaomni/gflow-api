@@ -1,7 +1,7 @@
 services:
   gflow-api:
-    build: .
-    image: gflow-api:latest
+    # build: .
+    image: ghcr.io/haskaomni/gflow-api:latest
     container_name: gflow-api
     ports:
       - "${GFLOW_API_BIND:-9008}:9008"   # MCP + REST API
@@ -23,11 +23,8 @@ services:
       - gflow-data:/data
       - gflow-auth:/home/flow/.local/share/gflow-cli
     shm_size: 1gb
-    cap_add:
-      - SYS_ADMIN
     security_opt:
       - seccomp:unconfined
-      - apparmor:unconfined
     restart: unless-stopped
 volumes:
   gflow-data:
