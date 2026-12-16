@@ -12,14 +12,17 @@
 
 ```bash
 docker compose up -d --build
-./scripts/login.sh      # 然后打开 http://<主机>:6080，登录 Google 直到 Flow 编辑器出现
-./scripts/smoke.sh      # 自检：模型列表 + 余额，不扣费
+# 1) 首次启动且未登录时，容器会自动在桌面拉起 Chrome 登录页；
+#    直接打开 http://127.0.0.1:6080 （noVNC）登录 Google 直到 Flow 编辑器出现即可
+#    （如窗口已超时或需换号，可手动执行 ./scripts/login.sh）
+# 2) 自检（模型列表 + 余额，不扣费）
+./scripts/smoke.sh
 ```
 
 - API 一律 `Authorization: Bearer <token>`；不设 `GFLOW_MCP_TOKEN` 时首启自动生成，
   打印在容器日志并写入 `/data/daemon.token`。
 - 两个卷：`/data`（产物/任务/token）、`/home/flow/.local/share/gflow-cli`（Google 登录态）。
-- 建议设置 `GFLOW_PROJECT=<已存在的 Flow 项目 id>` 和 `VNC_PASSWORD`。
+- `GFLOW_PROJECT` 默认留空由 `gflow` 自动建项目并复用；noVNC 默认仅绑定 `127.0.0.1:6080`，公网可通过 SSH 转发或设 `VNC_PASSWORD` + `GFLOW_NOVNC_BIND` 访问。
 
 ## 用法
 

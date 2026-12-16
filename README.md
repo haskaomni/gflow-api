@@ -18,12 +18,12 @@ layer decomposition), with a browser and a noVNC desktop included.
 ```bash
 docker compose up -d --build
 
-# 1) sign in (opens Chrome inside the container)
-./scripts/login.sh
-#    then open http://<host>:6080 in your browser, sign in to Google,
-#    and keep going until the Flow editor itself loads
+# 1) On first start with no saved session, Chrome opens automatically inside noVNC.
+#    Open http://127.0.0.1:6080 in your browser (or via SSH tunnel), sign in to Google,
+#    and keep going until the Flow editor itself loads.
+#    (To re-login or switch accounts later: ./scripts/login.sh)
 
-# 2) smoke test (no credits spent)
+# 2) Smoke test (no credits spent)
 ./scripts/smoke.sh
 ```
 
@@ -206,11 +206,13 @@ OpenRouter-style slugs are accepted everywhere in the REST layer; internal alias
 |---|---|---|
 | `GFLOW_MCP_TOKEN` | generated | API bearer token |
 | `GFLOW_MCP_PORT` / `GFLOW_MCP_HOST` | `9008` / `0.0.0.0` | API bind |
-| `GFLOW_PROJECT` | empty | Pin an existing Flow project id (recommended) |
-| `VNC_PASSWORD` | empty | noVNC password; **set it on shared networks** |
+| `GFLOW_API_BIND` / `GFLOW_NOVNC_BIND` | `9008` / `127.0.0.1:6080` | Compose host port bindings |
+| `GFLOW_AUTO_LOGIN` | `1` | Auto-open login browser on first start when signed out (`0` to disable) |
+| `GFLOW_PROJECT` | empty | Optional; leave empty to auto-create and reuse a Flow project |
+| `VNC_PASSWORD` | empty | noVNC password; **set it if exposing 6080 beyond localhost** |
 | `GFLOW_MODELS_UNAVAILABLE` | empty | e.g. `nano-pro,image4,veo-lite-lp` |
 | `GFLOW_CLI_BROWSER_VISIBILITY` | `headed` | Some accounts are rejected when headless |
-| `GFLOW_VERSION` (build ARG) | `0.118.0` | gflow-cli version |
+| `GFLOW_VERSION` (build ARG) | `0.119.0` | gflow-cli version |
 
 Volumes: `/data` (outputs, tasks, token) and `/home/flow/.local/share/gflow-cli` (Google session).
 

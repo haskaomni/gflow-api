@@ -541,12 +541,20 @@ async def rest_video_models(request):
     return JSONResponse({"data": data, "unavailable": UNAVAILABLE})
 
 
+def _request_base(request) -> str:
+    if os.environ.get("GFLOW_PUBLIC_BASE"):
+        return os.environ["GFLOW_PUBLIC_BASE"].rstrip("/")
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
+    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc).split(",")[0].strip()
+    return f"{proto}://{host}"
+
+
 async def rest_video_submit(request):
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": {"message": "request body must be JSON"}}, status_code=400)
-    base = f"{request.url.scheme}://{request.url.netloc}"
+    base = _request_base(request)
 
     def bad(msg: str, supported: Any = None) -> JSONResponse:
         payload = {"error": {"message": msg, "type": "invalid_request_error"}}
@@ -602,7 +610,7 @@ async def rest_video_status(request):
     task = task_read(request.path_params["job_id"])
     if not task:
         return JSONResponse({"error": {"message": "job not found"}}, status_code=404)
-    base = f"{request.url.scheme}://{request.url.netloc}"
+    base = _request_base(request)
     return JSONResponse(job_view(task, base))
 
 

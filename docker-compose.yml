@@ -5,11 +5,13 @@ services:
     container_name: gflow-api
     ports:
       - "${GFLOW_API_BIND:-9008}:9008"   # MCP + REST API
-      - "${GFLOW_NOVNC_BIND:-6080}:6080" # noVNC 远程桌面（登录/排障用）
+      - "${GFLOW_NOVNC_BIND:-127.0.0.1:6080}:6080" # noVNC 远程桌面（默认仅监听本机，首次启动自动拉起登录页）
     environment:
       # API token；不设置则首次启动自动生成，写入 /data/daemon.token 并打印到日志
       GFLOW_MCP_TOKEN: ${GFLOW_MCP_TOKEN:-}
-      # 固定使用某个已存在的 Flow 项目 id（可选，建议设置；新首页自动建项目可能失败）
+      # 首次启动且未登录时是否自动拉起浏览器等待 Google 登录（1=开启，0=关闭）
+      GFLOW_AUTO_LOGIN: ${GFLOW_AUTO_LOGIN:-1}
+      # 固定使用某个已存在的 Flow 项目 id（可选；留空则自动建项目并复用）
       GFLOW_PROJECT: ${GFLOW_PROJECT:-}
       # noVNC 桌面密码；公开网络务必设置
       VNC_PASSWORD: ${VNC_PASSWORD:-}

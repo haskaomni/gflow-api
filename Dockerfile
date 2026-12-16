@@ -4,7 +4,6 @@
 
 FROM ubuntu:24.04
 
-ARG GFLOW_VERSION=0.119.0
 ARG TARGETARCH
 ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
@@ -30,6 +29,7 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
       && rm -f /tmp/chrome.deb && rm -rf /var/lib/apt/lists/*; \
     fi
 
+ARG GFLOW_VERSION=0.119.0
 RUN pip install --break-system-packages --ignore-installed --no-cache-dir "gflow-cli==${GFLOW_VERSION}" mcp httpx uvicorn python-multipart \
     && python3 -m playwright install --with-deps chromium \
     && chmod -R a+rX /opt/pw-browsers
@@ -42,8 +42,9 @@ WORKDIR /app
 COPY server.py /app/server.py
 COPY docker/supervisord.conf /etc/supervisor/conf.d/gflow.conf
 COPY docker/entrypoint.sh /entrypoint.sh
+COPY docker/auto-login.sh /usr/local/bin/gflow-auto-login.sh
 COPY docker/novnc-index.html /usr/share/novnc/index.html
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh /usr/local/bin/gflow-auto-login.sh
 
 EXPOSE 9008 6080
 VOLUME ["/data", "/home/flow/.local/share/gflow-cli"]
