@@ -89,6 +89,32 @@ curl -sS -X POST http://<主机>:9008/mcp \
 `svg_layers`、`video_generate`（返回 task_id）、`task_get`、`image_show`。
 MCP 端无状态（json_response），不需要 initialize / session id。
 
+### 图片编辑（multipart）
+
+`POST /api/v1/images/edits`（`/v1/images/edits` 同）：
+
+- 普通模型：转发到 `gflow image i2i --ref <上传图>`，多文件按顺序作为多个 `--ref`；
+- 图层分解模型：转发到 `gflow image layers`（只用第一张图）。
+
+```bash
+# 普通 i2i
+curl -X POST http://<主机>:9008/api/v1/images/edits \
+  -H "Authorization: Bearer $TOKEN" \
+  -F model=google/gemini-nano-banana-2.1 \
+  -F 'prompt=make the teapot bright red' \
+  -F image=@/path/to/teapot.png
+
+# 图层分解
+curl -X POST http://<主机>:9008/api/v1/images/edits \
+  -H "Authorization: Bearer $TOKEN" \
+  -F model=google/nano-banana-3-layer-decomposition \
+  -F 'prompt=split background and crane' \
+  -F image=@/path/to/crane.png
+```
+
+字段：`prompt`（必填）、`model`、`n`（1-4）、`size`；`image` 可重复，单张 ≤20MB。
+返回与 generations 一致（图层模型额外带 `layer` / `role` / `layer_count`）。
+
 ## 模型命名
 
 REST 接受 OpenRouter 风格 slug 和内部别名：

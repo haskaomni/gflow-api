@@ -30,7 +30,7 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
       && rm -f /tmp/chrome.deb && rm -rf /var/lib/apt/lists/*; \
     fi
 
-RUN pip install --break-system-packages --ignore-installed --no-cache-dir "gflow-cli==${GFLOW_VERSION}" mcp httpx uvicorn \
+RUN pip install --break-system-packages --ignore-installed --no-cache-dir "gflow-cli==${GFLOW_VERSION}" mcp httpx uvicorn python-multipart \
     && python3 -m playwright install --with-deps chromium \
     && chmod -R a+rX /opt/pw-browsers
 

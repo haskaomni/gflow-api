@@ -52,6 +52,7 @@ All endpoints require `Authorization: Bearer <token>`. Routes exist under both `
 |---|---|
 | `GET /api/v1/models` | Models with `available` / `unavailable_reason` and aliases |
 | `POST /api/v1/images/generations` (alias `POST /api/v1/images`) | OpenAI Images shape, sync `b64_json` |
+| `POST /api/v1/images/edits` | multipart edits：普通模型走 i2i `--ref`，图层模型走 `image layers` |
 | `GET /api/v1/videos/models` | Video models and supported parameters |
 | `POST /api/v1/videos` | Submit video job → `202 {id,status:"pending",polling_url}` |
 | `GET /api/v1/videos/{id}` | Poll: `pending / in_progress / completed / failed` |
@@ -157,6 +158,32 @@ curl -sS -X POST http://localhost:9008/mcp \
 Tools: `models_list`, `credits_get`, `image_generate` (returns inline image content),
 `image_layers`, `svg_layers`, `video_generate` (returns `task_id`), `task_get`, `image_show`.
 The endpoint is stateless (`json_response`), so no `initialize` handshake / session id is needed.
+
+### Image edits (multipart)
+
+`POST /api/v1/images/edits`（`/v1/images/edits` 同）：
+
+- 普通模型：`gflow image i2i <prompt> --ref <上传图>`，多文件按顺序作为多个 `--ref`；
+- `google/nano-banana-3-layer-decomposition`：转发到 `gflow image layers`（只用第一张图）。
+
+```bash
+curl -X POST http://localhost:9008/api/v1/images/edits \
+  -H "Authorization: Bearer $TOKEN" \
+  -F model=google/gemini-nano-banana-2.1 \
+  -F 'prompt=make the teapot bright red' \
+  -F image=@/path/to/teapot.png
+# → {"created":...,"data":[{"b64_json":"..."}],"files":[...]}
+
+# 图层分解
+curl -X POST http://localhost:9008/api/v1/images/edits \
+  -H "Authorization: Bearer $TOKEN" \
+  -F model=google/nano-banana-3-layer-decomposition \
+  -F 'prompt=split background and crane' \
+  -F image=@/path/to/crane.png
+# → data[] 每项 {b64_json, layer, role: background|foreground}
+```
+
+字段：`prompt`（必填）、`model`、`n`（1-4）、`size`（同 generations）；`image` 可重复，单张 ≤20MB。
 
 ## Model names
 

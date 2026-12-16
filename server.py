@@ -710,6 +710,36 @@ async def resolve_input_image(body: dict[str, Any], target: Path) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------- OpenAI / OpenRouter 兼容 REST（通用）
+
+
+async def run_layers(source: str, prompt: str | None, target: Path) -> list[str]:
+    """图层分解，返回输出文件列表；抛异常由调用方转成 500。"""
+    args = ["image", "layers", source, "--out-dir", str(target), "--json"]
+    if prompt:
+        args += ["--prompt", prompt]
+    async with GEN_LOCK:
+        await gflow(args, timeout=600)
+    files = [f for f in files_in(target, (".png", ".jpg", ".jpeg")) if "/_input/" not in f]
+    if not files:
+        raise RuntimeError("no layers produced")
+    return files
+
+
+def layers_response(model: str, files: list[str], target: Path) -> JSONResponse:
+    data = []
+    for f in files:
+        name = Path(f).name
+        data.append({
+            "b64_json": base64.b64encode(Path(f).read_bytes()).decode(),
+            "layer": name,
+            "role": "background" if "background" in name else "foreground",
+            "mime_type": "image/png" if f.endswith(".png") else "image/jpeg",
+        })
+    return JSONResponse({"created": int(time.time()), "model": model, "data": data,
+                         "files": files, "out_dir": str(target), "layer_count": len(files)})
+
+
 async def rest_models(request):
     data = []
     for slug, internal, name, aliases in (
@@ -764,25 +794,11 @@ async def rest_image_generations(request):
         if prompt:
             args += ["--prompt", prompt]
         try:
-            async with GEN_LOCK:
-                await gflow(args, timeout=600)
+            files = await run_layers(source, prompt or None, target)
         except Exception as exc:
             return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
                                            "code": "layer_decomposition_failed"}}, status_code=500)
-        files = [f for f in files_in(target, (".png", ".jpg", ".jpeg")) if "/_input/" not in f]
-        if not files:
-            return JSONResponse({"error": {"message": "no layers produced", "type": "server_error"}}, status_code=500)
-        data = []
-        for f in files:
-            name = Path(f).name
-            data.append({
-                "b64_json": base64.b64encode(Path(f).read_bytes()).decode(),
-                "layer": name,
-                "role": "background" if "background" in name else "foreground",
-                "mime_type": "image/png" if f.endswith(".png") else "image/jpeg",
-            })
-        return JSONResponse({"created": int(time.time()), "model": model, "data": data,
-                             "files": files, "out_dir": str(target), "layer_count": len(files)})
+        return layers_response(model, files, target)
 
     if not prompt:
         return JSONResponse({"error": {"message": "prompt is required"}}, status_code=400)
@@ -807,6 +823,70 @@ async def rest_image_generations(request):
         "data": [{"b64_json": base64.b64encode(Path(f).read_bytes()).decode()} for f in files[:4]],
         "files": files,
         "aspect": aspect,
+    })
+
+
+async def rest_image_edits(request):
+    """OpenAI Images Edits：multipart 上传图片，普通模型走 i2i --ref，图层模型走 image layers。"""
+    form = await request.form()
+    prompt = (form.get("prompt") or "").strip()
+    model = form.get("model", "nano2")
+    if isinstance(model, str):
+        model = IMAGE_SLUGS.get(model, model)
+    if not prompt:
+        return JSONResponse({"error": {"message": "prompt is required", "param": "prompt"}}, status_code=400)
+
+    uploads = []
+    for key in ("image", "image[]", "images"):
+        for item in form.getlist(key):
+            if hasattr(item, "read"):
+                uploads.append(item)
+    if not uploads:
+        return JSONResponse({"error": {"message": "multipart field `image` (one or more files) is required",
+                                       "param": "image"}}, status_code=400)
+
+    target = new_dir("layers" if model in LAYER_MODELS else "edit")
+    input_dir = target / "_input"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    refs = []
+    for i, up in enumerate(uploads[:4]):
+        raw = await up.read()
+        if len(raw) > 20 * 1024 * 1024:
+            return JSONResponse({"error": {"message": "each image must be <= 20MB"}}, status_code=400)
+        p = input_dir / f"ref{i}.png"
+        p.write_bytes(raw)
+        refs.append(str(p))
+
+    if model in LAYER_MODELS:
+        try:
+            files = await run_layers(refs[0], prompt, target)
+        except Exception as exc:
+            return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
+                                           "code": "layer_decomposition_failed"}}, status_code=500)
+        return layers_response(model, files, target)
+
+    if (bad := check_model(model, "image")):
+        return JSONResponse(bad["error"], status_code=400)
+    count = max(1, min(4, int(form.get("n", 1))))
+    size = form.get("size", "1:1")
+    aspect = size if size in ASPECTS else "1:1"
+    args = ["image", "i2i", prompt, "--model", model, "--aspect", aspect,
+            "-n", str(count), "--out", str(target), "-o", "json"]
+    for r in refs:
+        args += ["--ref", r]
+    try:
+        async with GEN_LOCK:
+            await gflow(args, timeout=900)
+    except Exception as exc:
+        return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
+                                       "code": "generation_failed"}}, status_code=500)
+    files = [f for f in files_in(target, (".png", ".jpg", ".jpeg", ".webp")) if "/_input/" not in f]
+    if not files:
+        return JSONResponse({"error": {"message": "no image produced", "type": "server_error"}}, status_code=500)
+    return JSONResponse({
+        "created": int(time.time()),
+        "data": [{"b64_json": base64.b64encode(Path(f).read_bytes()).decode()} for f in files[:4]],
+        "files": files, "model": model, "aspect": aspect,
     })
 
 
@@ -837,10 +917,12 @@ def main() -> None:
     app.add_route("/api/v1/models", rest_models, methods=["GET"])
     app.add_route("/api/v1/images/generations", rest_image_generations, methods=["POST"])
     app.add_route("/api/v1/images", rest_image_generations, methods=["POST"])
+    app.add_route("/api/v1/images/edits", rest_image_edits, methods=["POST"])
     # OpenAI SDK convention: base_url = http://host:9008/v1
     app.add_route("/v1/models", rest_models, methods=["GET"])
     app.add_route("/v1/images/generations", rest_image_generations, methods=["POST"])
     app.add_route("/v1/images", rest_image_generations, methods=["POST"])
+    app.add_route("/v1/images/edits", rest_image_edits, methods=["POST"])
     app.add_route("/v1/videos", rest_video_submit, methods=["POST"])
     app.add_route("/v1/videos/models", rest_video_models, methods=["GET"])
     app.add_route("/v1/videos/{job_id}", rest_video_status, methods=["GET"])
