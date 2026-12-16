@@ -837,6 +837,14 @@ def main() -> None:
     app.add_route("/api/v1/models", rest_models, methods=["GET"])
     app.add_route("/api/v1/images/generations", rest_image_generations, methods=["POST"])
     app.add_route("/api/v1/images", rest_image_generations, methods=["POST"])
+    # OpenAI SDK convention: base_url = http://host:9008/v1
+    app.add_route("/v1/models", rest_models, methods=["GET"])
+    app.add_route("/v1/images/generations", rest_image_generations, methods=["POST"])
+    app.add_route("/v1/images", rest_image_generations, methods=["POST"])
+    app.add_route("/v1/videos", rest_video_submit, methods=["POST"])
+    app.add_route("/v1/videos/models", rest_video_models, methods=["GET"])
+    app.add_route("/v1/videos/{job_id}", rest_video_status, methods=["GET"])
+    app.add_route("/v1/videos/{job_id}/content", rest_video_content, methods=["GET"])
     uvicorn.run(app, host=HOST, port=PORT, log_level="info")
 
 

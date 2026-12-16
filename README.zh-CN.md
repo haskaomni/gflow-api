@@ -21,6 +21,74 @@ docker compose up -d --build
 - 两个卷：`/data`（产物/任务/token）、`/home/flow/.local/share/gflow-cli`（Google 登录态）。
 - 建议设置 `GFLOW_PROJECT=<已存在的 Flow 项目 id>` 和 `VNC_PASSWORD`。
 
+## 用法
+
+所有请求带 `Authorization: Bearer <token>`，base 为 `http://<主机>:9008`；路径同时支持 `/api/v1/...`（OpenRouter 风格）和 `/v1/...`（OpenAI SDK `base_url = http://<主机>:9008/v1`）。
+
+### 图片
+
+```bash
+curl -X POST http://<主机>:9008/api/v1/images/generations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/gemini-nano-banana-3","prompt":"a teapot on a wooden table","size":"16:9"}'
+# → {"created":...,"data":[{"b64_json":"..."}],"files":["/data/output/..."],"aspect":"16:9"}
+```
+
+OpenAI SDK 直接可用：`base_url="http://<主机>:9008/v1"`、`api_key=TOKEN`。
+`size` 可传 `"WxH"`（自动取最近画幅）或直接传 `1:1 / 16:9 / 9:16 / 4:3 / 3:4`；
+`quality/style/user` 忽略；`response_format` 只支持 `b64_json`。
+
+### 图层分解
+
+```bash
+# 服务端路径或 Flow media UUID
+curl -X POST http://<主机>:9008/api/v1/images/generations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/nano-banana-3-layer-decomposition","source":"/data/output/api/.../image.png"}'
+
+# base64 data URL 或 HTTP(S) URL（远程客户端）
+curl -X POST http://<主机>:9008/api/v1/images/generations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/nano-banana-3-layer-decomposition",
+       "input_references":[{"type":"image_url","image_url":{"url":"data:image/png;base64,...."}}]}'
+# → data[] 每项 {b64_json, layer, role: background|foreground}，另有 files / layer_count
+```
+
+### 视频（异步）
+
+```bash
+# 1) 提交
+JOB=$(curl -sS -X POST http://<主机>:9008/api/v1/videos \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/veo-3.1-lite","prompt":"a teapot, steam rising","aspect_ratio":"16:9"}')
+ID=$(echo "$JOB" | jq -r .id)
+
+# 2) 轮询，直到 status=completed
+curl -sS -H "Authorization: Bearer $TOKEN" http://<主机>:9008/api/v1/videos/$ID
+# → {"status":"completed","unsigned_urls":[".../content?index=0"],"usage":{"credits":10}}
+
+# 3) 下载
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://<主机>:9008/api/v1/videos/$ID/content?index=0" -o video.mp4
+```
+
+`duration` 仅 `google/omni-1.2-flash` 支持 3–15s；Veo 用 Flow 默认 8s，其它值 400。
+`resolution` 只能 `720p`。`generate_audio:false` 会返回 warning。`usage.credits` 是生成前后余额差。
+
+### MCP
+
+```bash
+curl -sS -X POST http://<主机>:9008/mcp \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"credits_get","arguments":{}}}'
+```
+
+工具：`models_list`、`credits_get`、`image_generate`（直接返回图像内容）、`image_layers`、
+`svg_layers`、`video_generate`（返回 task_id）、`task_get`、`image_show`。
+MCP 端无状态（json_response），不需要 initialize / session id。
+
 ## 模型命名
 
 REST 接受 OpenRouter 风格 slug 和内部别名：

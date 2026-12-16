@@ -43,7 +43,8 @@ container log, and stored in `/data/daemon.token`.
 
 ## API
 
-All endpoints require `Authorization: Bearer <token>`.
+All endpoints require `Authorization: Bearer <token>`. Routes exist under both `/api/v1/...`
+(OpenRouter style) and `/v1/...` (OpenAI SDK `base_url = http://host:9008/v1`).
 
 ### REST
 
@@ -76,6 +77,86 @@ curl -X POST http://<host>:9008/api/v1/videos \
   "headers": {"Authorization": "Bearer <token>"}
 }}}
 ```
+
+## Usage
+
+### Images
+
+OpenAI SDK works as-is (`base_url` + bearer token):
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:9008/v1", api_key=TOKEN)
+r = client.images.generate(model="google/gemini-nano-banana-2.1",
+                           prompt="a red origami crane, studio light",
+                           size="1:1", response_format="b64_json")
+open("crane.png", "wb").write(__import__("base64").b64decode(r.data[0].b64_json))
+```
+
+```bash
+curl -X POST http://localhost:9008/api/v1/images/generations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/gemini-nano-banana-3","prompt":"a teapot on a wooden table","size":"16:9"}'
+# → {"created":..., "data":[{"b64_json":"..."}], "files":["/data/output/..."], "aspect":"16:9"}
+```
+
+`size` accepts `"WxH"` (mapped to the nearest Flow aspect) or a Flow aspect directly
+(`1:1`, `16:9`, `9:16`, `4:3`, `3:4`). `quality` / `style` / `user` are ignored;
+`response_format` only supports `b64_json`.
+
+### Layer decomposition
+
+```bash
+# input from a server-side path (or a Flow media UUID)
+curl -X POST http://localhost:9008/api/v1/images/generations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/nano-banana-3-layer-decomposition","source":"/data/output/api/.../image.png"}'
+
+# input as base64 data URL or HTTP(S) URL (remote clients)
+curl -X POST http://localhost:9008/api/v1/images/generations \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/nano-banana-3-layer-decomposition",
+       "input_references":[{"type":"image_url","image_url":{"url":"data:image/png;base64,...."}}]}'
+# → data[] with {b64_json, layer, role: background|foreground}, plus files / layer_count
+```
+
+### Video (async)
+
+```bash
+# 1) submit
+JOB=$(curl -sS -X POST http://localhost:9008/api/v1/videos \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"model":"google/veo-3.1-lite","prompt":"a teapot, steam rising","aspect_ratio":"16:9"}')
+ID=$(echo "$JOB" | jq -r .id)
+
+# 2) poll until status is completed
+curl -sS -H "Authorization: Bearer $TOKEN" http://localhost:9008/api/v1/videos/$ID
+# → {"id":"...","status":"completed","unsigned_urls":[".../content?index=0"],
+#    "files":["/data/output/...mp4"],"usage":{"credits":10}}
+
+# 3) download
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  "http://localhost:9008/api/v1/videos/$ID/content?index=0" -o video.mp4
+```
+
+`duration` is only honoured on `google/omni-1.2-flash` (3–15s); Veo models use Flow's default
+(8s) and reject other values with 400. `resolution` must be `720p`. `generate_audio:false`
+returns a warning (audio is controlled by Flow). `usage.credits` is measured from the account
+balance before/after the job.
+
+### MCP
+
+```bash
+curl -sS -X POST http://localhost:9008/mcp \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call",
+       "params":{"name":"credits_get","arguments":{}}}'
+```
+
+Tools: `models_list`, `credits_get`, `image_generate` (returns inline image content),
+`image_layers`, `svg_layers`, `video_generate` (returns `task_id`), `task_get`, `image_show`.
+The endpoint is stateless (`json_response`), so no `initialize` handshake / session id is needed.
 
 ## Model names
 
