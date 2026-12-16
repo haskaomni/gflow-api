@@ -34,7 +34,9 @@ from starlette.responses import FileResponse, JSONResponse
 # ---------------------------------------------------------------- 配置
 
 GFLOW_BIN = os.environ.get("GFLOW_BIN", "gflow")
-GFLOW_PROJECT = os.environ.get("GFLOW_PROJECT", "")  # 可选：固定 Flow 项目 id；留空则由 gflow 自建项目
+GFLOW_PROJECT = os.environ.get("GFLOW_PROJECT", "")  # 可选：固定 Flow 项目 id；留空则自动选取/创建并持久化复用
+PROJECT_FILE = Path(os.environ.get("GFLOW_PROJECT_FILE", "/data/default.project"))
+REST_QUEUE_WAIT = float(os.environ.get("GFLOW_REST_QUEUE_WAIT", "0"))
 TOKEN_FILE = os.environ.get("GFLOW_MCP_TOKEN_FILE", "/data/daemon.token")
 OUTPUT_DIR = Path(os.environ.get("GFLOW_OUTPUT_DIR", "/data/output"))
 TASKS_DIR = Path(os.environ.get("GFLOW_TASKS_DIR", "/data/tasks"))
@@ -219,6 +221,88 @@ async def read_credits() -> int | None:
 #: 所有生成类调用的全局互斥锁：单 profile + 单 Chrome，必须串行。
 GEN_LOCK = asyncio.Lock()
 
+
+async def _ensure_default_project() -> None:
+    """未显式指定 GFLOW_PROJECT 时，自动复用或创建一个 Flow 项目并持久化，避免每次新建浪费 ~20s。"""
+    if GFLOW_PROJECT or CLI_ENV.get("GFLOW_CLI_PROJECT"):
+        return
+    if PROJECT_FILE.exists():
+        saved = PROJECT_FILE.read_text().strip()
+        if saved:
+            CLI_ENV["GFLOW_CLI_PROJECT"] = saved
+            return
+    try:
+        data = await gflow(["project", "list", "-o", "json"], timeout=30)
+        projects = data.get("projects") if isinstance(data, dict) else []
+        if isinstance(projects, list):
+            for proj in projects:
+                pid = (proj or {}).get("project_id") if isinstance(proj, dict) else None
+                if isinstance(pid, str) and pid.strip():
+                    pid = pid.strip()
+                    PROJECT_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    PROJECT_FILE.write_text(pid)
+                    CLI_ENV["GFLOW_CLI_PROJECT"] = pid
+                    print(f"[gflow-api] auto-selected Flow project: {pid} (saved to {PROJECT_FILE})", flush=True)
+                    return
+    except Exception as exc:
+        print(f"[gflow-api] warning: failed to list Flow projects: {exc}", flush=True)
+
+    try:
+        created = await gflow(["project", "create", "--name", "gflow-api", "-o", "json"], timeout=150)
+        pid = None
+        if isinstance(created, dict):
+            pid = created.get("project_id") or created.get("id")
+        if not pid:
+            m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", json.dumps(created))
+            pid = m.group(0) if m else None
+        if isinstance(pid, str) and pid.strip():
+            pid = pid.strip()
+            PROJECT_FILE.parent.mkdir(parents=True, exist_ok=True)
+            PROJECT_FILE.write_text(pid)
+            CLI_ENV["GFLOW_CLI_PROJECT"] = pid
+            print(f"[gflow-api] auto-created default Flow project: {pid} (saved to {PROJECT_FILE})", flush=True)
+    except Exception as exc:
+        print(f"[gflow-api] warning: failed to auto-create Flow project: {exc}", flush=True)
+
+
+def _maybe_reset_default_project(err_msg: str) -> None:
+    """若自动复用的项目已失效/被删除，清理缓存以便下次请求重新选择或创建。"""
+    if GFLOW_PROJECT or not CLI_ENV.get("GFLOW_CLI_PROJECT"):
+        return
+    low = (err_msg or "").lower()
+    if "project" in low and any(tok in low for tok in ("not found", "404", "deleted", "forbidden", "does not exist")):
+        CLI_ENV.pop("GFLOW_CLI_PROJECT", None)
+        try:
+            PROJECT_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+        print("[gflow-api] cleared stale default Flow project cache", flush=True)
+
+
+async def _acquire_rest_slot() -> bool:
+    if REST_QUEUE_WAIT <= 0:
+        if GEN_LOCK.locked():
+            return False
+        await GEN_LOCK.acquire()
+        return True
+    try:
+        await asyncio.wait_for(GEN_LOCK.acquire(), timeout=REST_QUEUE_WAIT)
+        return True
+    except TimeoutError:
+        return False
+
+
+def _busy_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": {
+            "message": "gflow-api is busy running another generation task; retry shortly or failover",
+            "type": "rate_limit_error",
+            "code": "server_busy",
+        }},
+        status_code=429,
+        headers={"Retry-After": "15"},
+    )
+
 # ---------------------------------------------------------------- 任务表（视频等长任务）
 
 
@@ -332,9 +416,11 @@ async def image_generate(
     target = new_dir("img")
     try:
         async with GEN_LOCK:
+            await _ensure_default_project()
             await gflow(["image", "t2i", prompt, "--model", model, "--aspect", aspect,
                          "-n", str(count), "--out", str(target), "-o", "json"], timeout=600)
     except Exception as exc:
+        _maybe_reset_default_project(str(exc))
         return [TextContent(type="text", text=json.dumps(err(str(exc)[:600]), ensure_ascii=False))]
     files = files_in(target, (".png", ".jpg", ".jpeg", ".webp"))
     if not files:
@@ -361,10 +447,12 @@ async def image_layers(source: str, prompt: str | None = None) -> dict[str, Any]
         args += ["--prompt", prompt]
     try:
         async with GEN_LOCK:
+            await _ensure_default_project()
             data = await gflow(args, timeout=600)
         layers = files_in(target, (".png", ".jpg", ".jpeg"))
         return ok({"layers": layers, "count": len(layers), "out_dir": str(target), "raw": data})
     except Exception as exc:
+        _maybe_reset_default_project(str(exc))
         return err(str(exc)[:500], hint="确认 source 路径存在且在服务端可读")
 
 
@@ -381,10 +469,12 @@ async def svg_layers(prompt: str, aspect: str | None = None, image: str | None =
         args += ["--image", image]
     try:
         async with GEN_LOCK:
+            await _ensure_default_project()
             data = await gflow(args, timeout=600)
         return ok({"files": files_in(target, (".svg", ".png", ".jpg", ".jpeg")),
                    "out_dir": str(target), "raw": data})
     except Exception as exc:
+        _maybe_reset_default_project(str(exc))
         return err(str(exc)[:500])
 
 
@@ -418,10 +508,12 @@ def make_video_job(prompt: str, model: str, aspect: str, duration: int | None,
         if mode == "i2v":
             args += ["--initial-frame", initial_frame]
         async with GEN_LOCK:
+            await _ensure_default_project()
             try:
                 # 视频强制 UI 传输：直连时丢过提交响应、认不出 clip；UI 能拿到 media id，便于补下载
                 data = await gflow(args, timeout=2400, extra_env={"GFLOW_CLI_TRANSPORT": "ui_automation"})
             except Exception as exc:
+                _maybe_reset_default_project(str(exc))
                 # 生成已扣费但下载失败（MediaDownloadError, exit 6）时，按 media id 补下载，
                 # 不把一条已经生成的视频报错给用户
                 ids = re.findall(r'"completed_media_ids":\s*\[\s*"([0-9a-f-]{36})"', str(exc))
@@ -736,12 +828,17 @@ async def resolve_input_image(body: dict[str, Any], target: Path) -> str | None:
 # ---------------------------------------------------------------- OpenAI / OpenRouter 兼容 REST（通用）
 
 
-async def run_layers(source: str, prompt: str | None, target: Path) -> list[str]:
+async def run_layers(source: str, prompt: str | None, target: Path, *, hold_lock: bool = True) -> list[str]:
     """图层分解，返回输出文件列表；抛异常由调用方转成 500。"""
     args = ["image", "layers", source, "--out-dir", str(target), "--json"]
     if prompt:
         args += ["--prompt", prompt]
-    async with GEN_LOCK:
+    if hold_lock:
+        async with GEN_LOCK:
+            await _ensure_default_project()
+            await gflow(args, timeout=600)
+    else:
+        await _ensure_default_project()
         await gflow(args, timeout=600)
     files = [f for f in files_in(target, (".png", ".jpg", ".jpeg")) if "/_input/" not in f]
     if not files:
@@ -813,14 +910,16 @@ async def rest_image_generations(request):
                 "message": f"{model} 是图层分解模型，需要输入图：source/image 给服务端路径或 Flow media UUID，"
                            "input_references/image_url 可给 base64 data URL 或 HTTP(S) URL",
                 "type": "invalid_request_error", "param": "source"}}, status_code=400)
-        args = ["image", "layers", source, "--out-dir", str(target), "--json"]
-        if prompt:
-            args += ["--prompt", prompt]
+        if not await _acquire_rest_slot():
+            return _busy_response()
         try:
-            files = await run_layers(source, prompt or None, target)
+            files = await run_layers(source, prompt or None, target, hold_lock=False)
         except Exception as exc:
+            _maybe_reset_default_project(str(exc))
             return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
                                            "code": "layer_decomposition_failed"}}, status_code=500)
+        finally:
+            GEN_LOCK.release()
         return layers_response(model, files, target)
 
     if not prompt:
@@ -830,13 +929,18 @@ async def rest_image_generations(request):
     aspect = _parse_aspect(body.get("aspect_ratio") or body.get("size"))
     count = max(1, min(4, int(body.get("n", 1))))
     target = new_dir("img")
+    if not await _acquire_rest_slot():
+        return _busy_response()
     try:
-        async with GEN_LOCK:
-            await gflow(["image", "t2i", prompt, "--model", model, "--aspect", aspect,
-                         "-n", str(count), "--out", str(target), "-o", "json"], timeout=600)
+        await _ensure_default_project()
+        await gflow(["image", "t2i", prompt, "--model", model, "--aspect", aspect,
+                     "-n", str(count), "--out", str(target), "-o", "json"], timeout=600)
     except Exception as exc:
+        _maybe_reset_default_project(str(exc))
         return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
                                        "code": "generation_failed"}}, status_code=500)
+    finally:
+        GEN_LOCK.release()
     files = files_in(target, (".png", ".jpg", ".jpeg", ".webp"))
     if not files:
         return JSONResponse({"error": {"message": "no image produced", "type": "server_error"}}, status_code=500)
@@ -974,11 +1078,16 @@ async def rest_image_edits(request):
         aspect = _parse_aspect(form.get("aspect_ratio") or form.get("size"))
 
     if model in LAYER_MODELS:
+        if not await _acquire_rest_slot():
+            return _busy_response()
         try:
-            files = await run_layers(refs[0], prompt or None, target)
+            files = await run_layers(refs[0], prompt or None, target, hold_lock=False)
         except Exception as exc:
+            _maybe_reset_default_project(str(exc))
             return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
                                            "code": "layer_decomposition_failed"}}, status_code=500)
+        finally:
+            GEN_LOCK.release()
         return layers_response(model, files, target)
 
     if not prompt:
@@ -989,12 +1098,17 @@ async def rest_image_edits(request):
             "-n", str(count), "--out", str(target), "-o", "json"]
     for r in refs:
         args += ["--ref", r]
+    if not await _acquire_rest_slot():
+        return _busy_response()
     try:
-        async with GEN_LOCK:
-            await gflow(args, timeout=900)
+        await _ensure_default_project()
+        await gflow(args, timeout=900)
     except Exception as exc:
+        _maybe_reset_default_project(str(exc))
         return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
                                        "code": "generation_failed"}}, status_code=500)
+    finally:
+        GEN_LOCK.release()
     files = [f for f in files_in(target, (".png", ".jpg", ".jpeg", ".webp")) if "/_input/" not in f]
     if not files:
         return JSONResponse({"error": {"message": "no image produced", "type": "server_error"}}, status_code=500)

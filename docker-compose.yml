@@ -13,6 +13,8 @@ services:
       GFLOW_AUTO_LOGIN: ${GFLOW_AUTO_LOGIN:-1}
       # 固定使用某个已存在的 Flow 项目 id（可选；留空则自动建项目并复用）
       GFLOW_PROJECT: ${GFLOW_PROJECT:-}
+      # REST 生图/改图遇并发忙时的等待秒数（0=立即返回 429 便于上游秒级 Failover）
+      GFLOW_REST_QUEUE_WAIT: ${GFLOW_REST_QUEUE_WAIT:-0}
       # noVNC 桌面密码；公开网络务必设置
       VNC_PASSWORD: ${VNC_PASSWORD:-}
       # 按账号裁剪模型，如 "nano-pro,image4,veo-lite-lp"
