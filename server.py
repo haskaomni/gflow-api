@@ -37,6 +37,8 @@ GFLOW_BIN = os.environ.get("GFLOW_BIN", "gflow")
 GFLOW_PROJECT = os.environ.get("GFLOW_PROJECT", "")  # 可选：固定 Flow 项目 id；留空则自动选取/创建并持久化复用
 PROJECT_FILE = Path(os.environ.get("GFLOW_PROJECT_FILE", "/data/default.project"))
 REST_QUEUE_WAIT = float(os.environ.get("GFLOW_REST_QUEUE_WAIT", "0"))
+REST_IMAGE_TIMEOUT = int(os.environ.get("GFLOW_REST_IMAGE_TIMEOUT", "115"))
+MAX_RESOLUTION = os.environ.get("GFLOW_MAX_RESOLUTION", "1K").strip().upper() or "1K"
 TOKEN_FILE = os.environ.get("GFLOW_MCP_TOKEN_FILE", "/data/daemon.token")
 OUTPUT_DIR = Path(os.environ.get("GFLOW_OUTPUT_DIR", "/data/output"))
 TASKS_DIR = Path(os.environ.get("GFLOW_TASKS_DIR", "/data/tasks"))
@@ -69,6 +71,7 @@ CLI_ENV = {
     "DISPLAY": DISPLAY,
     "GFLOW_CLI_BROWSER_VISIBILITY": BROWSER_VISIBILITY,
     "GFLOW_CLI_OUTPUT_DIR": str(OUTPUT_DIR),
+    "GFLOW_CLI_UPDATE_CHECK": os.environ.get("GFLOW_CLI_UPDATE_CHECK", "0"),
 }
 if GFLOW_PROJECT:
     CLI_ENV["GFLOW_CLI_PROJECT"] = GFLOW_PROJECT
@@ -98,21 +101,64 @@ UNAVAILABLE = {
     "veo-quality": "retired by Flow on 2026-12-07",
     "omni-flash": "retired by Flow on 2026-12-07",
 }
-ASPECTS = ["1:1", "16:9", "9:16", "4:3", "3:4"]
-_ASPECT_RATIOS = [("1:1", 1.0), ("16:9", 16 / 9), ("9:16", 9 / 16), ("4:3", 4 / 3), ("3:4", 3 / 4)]
+ASPECTS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "4:1", "1:4", "8:1", "1:8"]
+_ASPECT_RATIOS = [
+    ("1:1", 1.0),
+    ("16:9", 16 / 9),
+    ("9:16", 9 / 16),
+    ("4:3", 4 / 3),
+    ("3:4", 3 / 4),
+    ("3:2", 3 / 2),
+    ("2:3", 2 / 3),
+    ("4:5", 4 / 5),
+    ("5:4", 5 / 4),
+    ("21:9", 21 / 9),
+    ("4:1", 4.0),
+    ("1:4", 0.25),
+    ("8:1", 8.0),
+    ("1:8", 0.125),
+]
 
 
 def _parse_aspect(raw: Any) -> str:
     s = str(raw or "").strip().lower()
     if s in ASPECTS:
         return s
-    m = re.fullmatch(r"(\d+)\s*x\s*(\d+)", s)
+    m = re.fullmatch(r"(\d+)\s*[xX×]\s*(\d+)", s)
     if m:
         w, h = int(m.group(1)), int(m.group(2))
         if w > 0 and h > 0:
             target = w / h
             return min(_ASPECT_RATIOS, key=lambda kv: abs(kv[1] - target))[0]
     return "1:1"
+
+
+def _parse_resolution(raw_res: Any, raw_size: Any = None) -> str:
+    for val in (raw_res, raw_size):
+        cleaned = str(val or "").strip()
+        if not cleaned:
+            continue
+        upper = cleaned.upper()
+        if upper in ("1K", "2K", "4K", "8K"):
+            return upper
+        m = re.fullmatch(r"(\d+)\s*[xX×]\s*(\d+)", cleaned)
+        if m:
+            longest = max(int(m.group(1)), int(m.group(2)))
+            if longest >= 7000:
+                return "8K"
+            if longest >= 3500:
+                return "4K"
+            if longest >= 1800:
+                return "2K"
+            return "1K"
+    return "1K"
+
+
+def _unsupported_feature_response(message: str, code: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": {"message": message, "type": "invalid_request_error", "code": code}},
+        status_code=404,
+    )
 
 INSTRUCTIONS = """Google Flow image/video generation via gflow-cli. Rules:
 1) Generation calls are serialized server-side (one browser, one profile). Clients need no rate limiting, but parallelism will not speed anything up.
@@ -833,13 +879,14 @@ async def run_layers(source: str, prompt: str | None, target: Path, *, hold_lock
     args = ["image", "layers", source, "--out-dir", str(target), "--json"]
     if prompt:
         args += ["--prompt", prompt]
+    layer_timeout = max(REST_IMAGE_TIMEOUT, 180)
     if hold_lock:
         async with GEN_LOCK:
             await _ensure_default_project()
-            await gflow(args, timeout=600)
+            await gflow(args, timeout=layer_timeout)
     else:
         await _ensure_default_project()
-        await gflow(args, timeout=600)
+        await gflow(args, timeout=layer_timeout)
     files = [f for f in files_in(target, (".png", ".jpg", ".jpeg")) if "/_input/" not in f]
     if not files:
         raise RuntimeError("no layers produced")
@@ -925,7 +972,17 @@ async def rest_image_generations(request):
     if not prompt:
         return JSONResponse({"error": {"message": "prompt is required"}}, status_code=400)
     if (bad := check_model(model, "image")):
-        return JSONResponse(bad["error"], status_code=400)
+        return JSONResponse({"error": bad["error"]}, status_code=404)
+    img_cfg = body.get("image_config") if isinstance(body.get("image_config"), dict) else {}
+    resolution = _parse_resolution(
+        body.get("resolution") or img_cfg.get("resolution") or body.get("image_size") or img_cfg.get("image_size"),
+        body.get("size"),
+    )
+    if MAX_RESOLUTION == "1K" and resolution != "1K":
+        return _unsupported_feature_response(
+            f"gflow-api only supports 1K resolution (got {resolution}); failover for higher resolutions",
+            "unsupported_resolution",
+        )
     aspect = _parse_aspect(body.get("aspect_ratio") or body.get("size"))
     count = max(1, min(4, int(body.get("n", 1))))
     target = new_dir("img")
@@ -934,10 +991,14 @@ async def rest_image_generations(request):
     try:
         await _ensure_default_project()
         await gflow(["image", "t2i", prompt, "--model", model, "--aspect", aspect,
-                     "-n", str(count), "--out", str(target), "-o", "json"], timeout=600)
+                     "-n", str(count), "--out", str(target), "-o", "json"], timeout=REST_IMAGE_TIMEOUT)
     except Exception as exc:
-        _maybe_reset_default_project(str(exc))
-        return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
+        msg = str(exc)
+        _maybe_reset_default_project(msg)
+        if "未完成" in msg and "超过" in msg:
+            return JSONResponse({"error": {"message": msg[:600], "type": "server_error",
+                                           "code": "generation_timeout"}}, status_code=504)
+        return JSONResponse({"error": {"message": msg[:600], "type": "server_error",
                                        "code": "generation_failed"}}, status_code=500)
     finally:
         GEN_LOCK.release()
@@ -949,6 +1010,7 @@ async def rest_image_generations(request):
         "data": [{"b64_json": base64.b64encode(Path(f).read_bytes()).decode()} for f in files[:4]],
         "files": files,
         "aspect": aspect,
+        "resolution": "1K",
     })
 
 
@@ -1049,12 +1111,19 @@ async def rest_image_edits(request):
                                            "param": "image"}}, status_code=400)
         count = max(1, min(4, int(body.get("n", 1))))
         aspect = _parse_aspect(body.get("aspect_ratio") or body.get("size"))
+        img_cfg = body.get("image_config") if isinstance(body.get("image_config"), dict) else {}
+        resolution = _parse_resolution(
+            body.get("resolution") or img_cfg.get("resolution") or body.get("image_size") or img_cfg.get("image_size"),
+            body.get("size"),
+        )
+        has_mask = bool(body.get("mask") or body.get("markup"))
     else:
         form = await request.form()
         prompt = (form.get("prompt") or "").strip()
         model = form.get("model", "nano2")
         if isinstance(model, str):
             model = IMAGE_SLUGS.get(model, model)
+        has_mask = bool(form.get("mask") or form.get("markup") or form.getlist("mask"))
         uploads = []
         for key in ("image", "image[]", "images"):
             for item in form.getlist(key):
@@ -1076,6 +1145,7 @@ async def rest_image_edits(request):
             refs.append(str(p))
         count = max(1, min(4, int(form.get("n", 1))))
         aspect = _parse_aspect(form.get("aspect_ratio") or form.get("size"))
+        resolution = _parse_resolution(form.get("resolution") or form.get("image_size"), form.get("size"))
 
     if model in LAYER_MODELS:
         if not await _acquire_rest_slot():
@@ -1083,8 +1153,12 @@ async def rest_image_edits(request):
         try:
             files = await run_layers(refs[0], prompt or None, target, hold_lock=False)
         except Exception as exc:
-            _maybe_reset_default_project(str(exc))
-            return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
+            msg = str(exc)
+            _maybe_reset_default_project(msg)
+            if "未完成" in msg and "超过" in msg:
+                return JSONResponse({"error": {"message": msg[:600], "type": "server_error",
+                                               "code": "generation_timeout"}}, status_code=504)
+            return JSONResponse({"error": {"message": msg[:600], "type": "server_error",
                                            "code": "layer_decomposition_failed"}}, status_code=500)
         finally:
             GEN_LOCK.release()
@@ -1093,7 +1167,17 @@ async def rest_image_edits(request):
     if not prompt:
         return JSONResponse({"error": {"message": "prompt is required", "param": "prompt"}}, status_code=400)
     if (bad := check_model(model, "image")):
-        return JSONResponse(bad["error"], status_code=400)
+        return JSONResponse({"error": bad["error"]}, status_code=404)
+    if has_mask:
+        return _unsupported_feature_response(
+            "gflow-api does not support mask/inpainting edits; failover to a mask-capable provider",
+            "unsupported_mask",
+        )
+    if MAX_RESOLUTION == "1K" and resolution != "1K":
+        return _unsupported_feature_response(
+            f"gflow-api only supports 1K resolution (got {resolution}); failover for higher resolutions",
+            "unsupported_resolution",
+        )
     args = ["image", "i2i", prompt, "--model", model, "--aspect", aspect,
             "-n", str(count), "--out", str(target), "-o", "json"]
     for r in refs:
@@ -1102,10 +1186,14 @@ async def rest_image_edits(request):
         return _busy_response()
     try:
         await _ensure_default_project()
-        await gflow(args, timeout=900)
+        await gflow(args, timeout=REST_IMAGE_TIMEOUT)
     except Exception as exc:
-        _maybe_reset_default_project(str(exc))
-        return JSONResponse({"error": {"message": str(exc)[:600], "type": "server_error",
+        msg = str(exc)
+        _maybe_reset_default_project(msg)
+        if "未完成" in msg and "超过" in msg:
+            return JSONResponse({"error": {"message": msg[:600], "type": "server_error",
+                                           "code": "generation_timeout"}}, status_code=504)
+        return JSONResponse({"error": {"message": msg[:600], "type": "server_error",
                                        "code": "generation_failed"}}, status_code=500)
     finally:
         GEN_LOCK.release()
@@ -1115,7 +1203,7 @@ async def rest_image_edits(request):
     return JSONResponse({
         "created": int(time.time()),
         "data": [{"b64_json": base64.b64encode(Path(f).read_bytes()).decode()} for f in files[:4]],
-        "files": files, "model": model, "aspect": aspect,
+        "files": files, "model": model, "aspect": aspect, "resolution": "1K",
     })
 
 
